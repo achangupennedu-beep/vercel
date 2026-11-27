@@ -2236,6 +2236,7 @@ export function Dashboard() {
             {chain?.analytics?.dataQuality && (
               <span
                 className="px-1.5 py-0.5 rounded"
+                title={`Timestamp aligned: ${chain.analytics.dataQuality.timestampAligned ?? 0}; mismatched: ${chain.analytics.dataQuality.timestampMismatch ?? 0}; unverified: ${chain.analytics.dataQuality.timestampUnverified ?? 0}`}
                 style={{
                   color: chain.analytics.dataQuality.cleanPct > 80 ? '#00d48a'
                     : chain.analytics.dataQuality.cleanPct > 50 ? '#f59e0b' : '#ff3d5a',

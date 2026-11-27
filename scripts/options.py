@@ -197,7 +197,7 @@ def _get(url, headers=None, timeout=8):
 
 # ── Black-Scholes Math Engine ────────────────────────────────────────────────
 
-def ncdf(x):  return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+def ncdf(x):  return 0.5 * math.erfc(-x / math.sqrt(2))
 def npdf(x):  return math.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
 
 # Continuous dividend yield by symbol — exact mirror of DIV_YIELD_TABLE in dashboard.tsx.
@@ -234,24 +234,40 @@ def get_div_yield(symbol: str) -> float:
     return DIV_YIELD_TABLE.get(symbol.upper(), DEFAULT_DIV_YIELD)
 
 def bs_price(S, K, T, r, sigma, is_call, q=0.0):
-    """Merton (1973) continuous-dividend Black-Scholes price."""
-    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
+    """Merton Black-Scholes price with OTM parity normalization to limit cancellation."""
+    if S <= 0 or K <= 0:
+        return 0.0
+    if T <= 0:
         return max(0.0, (S - K) if is_call else (K - S))
+    if sigma <= 0:
+        a, b = S * math.exp(-q * T), K * math.exp(-r * T)
+        return max(0.0, (a - b) if is_call else (b - a))
     sq = math.sqrt(T)
     d1 = (math.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * sq)
     d2 = d1 - sigma * sq
-    disc  = math.exp(-r * T)
-    discQ = math.exp(-q * T)
-    if is_call:
-        return S * discQ * ncdf(d1) - K * disc * ncdf(d2)
-    return K * disc * ncdf(-d2) - S * discQ * ncdf(-d1)
+    a = S * math.exp(-q * T)
+    b = K * math.exp(-r * T)
+    if a <= b:
+        otm_call = a * ncdf(d1) - b * ncdf(d2)
+        return max(0.0, otm_call) if is_call else max(0.0, otm_call + b - a)
+    otm_put = b * ncdf(-d2) - a * ncdf(-d1)
+    return max(0.0, otm_put + a - b) if is_call else max(0.0, otm_put)
 
 def bs_greeks(S, K, T, r, sigma, is_call, q=0.0):
     """Merton (1973) continuous-dividend Black-Scholes greeks."""
-    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
-        return {"delta": 1.0 if (is_call and S > K) else 0.0, "gamma": 0, "theta": 0,
-                "vega": 0, "rho": 0, "vanna": 0, "charm": 0, "volga": 0, "speed": 0,
-                "lambda": 0}
+    if S <= 0 or K <= 0:
+        delta = 0.0
+    elif T <= 0:
+        delta = (1.0 if S > K else 0.5 if S == K else 0.0) if is_call else (-1.0 if S < K else -0.5 if S == K else 0.0)
+    elif sigma <= 0:
+        a, b = S * math.exp(-q * T), K * math.exp(-r * T)
+        discount_q = math.exp(-q * T)
+        delta = (discount_q if a > b else 0.5 * discount_q if a == b else 0.0) if is_call else (-discount_q if a < b else -0.5 * discount_q if a == b else 0.0)
+    else:
+        delta = None
+    if delta is not None:
+        return {"delta": delta, "gamma": 0, "theta": 0, "vega": 0, "rho": 0,
+                "vanna": 0, "charm": 0, "volga": 0, "speed": 0, "lambda": 0}
     sq    = math.sqrt(T)
     d1    = (math.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * sq)
     d2    = d1 - sigma * sq
@@ -318,7 +334,7 @@ def solve_iv(S, K, T, r, market_price, is_call, q=0.0, tol=1e-8, max_iter=8):
     Stage 2: Halley iteration (order-3 convergence).
       Uses exact vega and volga (∂vega/∂σ = vega·d1·d2/σ) at each step.
       Convergence: |ε_{n+1}| ∝ |ε_n|³ vs Newton's |ε_{n+1}| ∝ |ε_n|².
-      Typically reaches |Δσ| < 1e-10 in 3 iterations from the CM seed.
+      Stops on a volatility-step bound of 1e-8, not a price-only residual.
       Halley update:  δ_H = δ_N / (1 − δ_N · volga / (2·vega))
       Reference: Li (2008) "New root-finding algorithms for option pricing."
 
@@ -326,7 +342,7 @@ def solve_iv(S, K, T, r, market_price, is_call, q=0.0, tol=1e-8, max_iter=8):
       Guaranteed to converge when Halley diverges (deep OTM, near-intrinsic,
       high vomma regime). Illinois modification of regula falsi avoids the
       slow linear convergence of bisection and the possible divergence of NR.
-      Tolerance: 1e-10 (tighter than tol, ensures full double-precision output).
+      Stops when the implied-volatility bracket width is at most 1e-8.
       Reference: Ford (1995) Numerical Analysis / AERE Report R-9259.
 
     References:
@@ -341,7 +357,8 @@ def solve_iv(S, K, T, r, market_price, is_call, q=0.0, tol=1e-8, max_iter=8):
     discR = math.exp(-r * T)
 
     intrinsic = max(0.0, S * discQ - K * discR) if is_call else max(0.0, K * discR - S * discQ)
-    if market_price <= intrinsic + 1e-8:
+    price_roundoff = 8 * math.ulp(max(abs(market_price), abs(intrinsic), 1.0))
+    if market_price <= intrinsic + price_roundoff:
         return 0.0
 
     # ── Stage 1: Corrado-Miller (1996) rational seed ──────────────────────────
@@ -372,19 +389,22 @@ def solve_iv(S, K, T, r, market_price, is_call, q=0.0, tol=1e-8, max_iter=8):
         if vega < 1e-14:
             break
         diff   = p_fit - market_price
-        if abs(diff) < tol:
-            return round(sigma, 8)
         # Volga = ∂vega/∂σ = vega · d1 · d2 / σ  (Hull §19.4 / Haug eq A.16)
         volga  = vega * d1 * d2 / sigma if sigma > 1e-10 else 0.0
         # Halley update: δ_H = δ_N / (1 - δ_N · volga/(2·vega))
         delta_n = diff / vega
         denom   = 1.0 - 0.5 * delta_n * volga / vega
         delta_h = delta_n / denom if abs(denom) > 1e-12 else delta_n
+        if abs(delta_h) <= 1e-8 and abs(diff) <= tol:
+            return round(sigma, 8)
         sigma  -= delta_h
         sigma   = max(1e-4, min(sigma, 20.0))
 
-    # Check if Halley converged
-    if abs(bs_price(S, K, T, r, sigma, is_call, q) - market_price) < tol:
+    # A small price residual is insufficient when vega is small; assess its implied volatility error.
+    residual = bs_price(S, K, T, r, sigma, is_call, q) - market_price
+    d1 = (math.log(S / K) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sq)
+    vega = S * discQ * npdf(d1) * sq
+    if abs(residual) <= tol and vega > 0 and abs(residual) / vega <= 1e-8:
         return round(sigma, 8)
 
     # ── Stage 3: Illinois (Brent-class) bracket ───────────────────────────────
@@ -400,7 +420,7 @@ def solve_iv(S, K, T, r, market_price, is_call, q=0.0, tol=1e-8, max_iter=8):
         mid   = hi - f_hi * (hi - lo) / (f_hi - f_lo + 1e-300)
         mid   = max(lo * (1 + 1e-10), min(hi * (1 - 1e-10), mid))
         f_mid = bs_price(S, K, T, r, mid, is_call, q) - market_price
-        if abs(f_mid) < 1e-10 or (hi - lo) < 1e-12:
+        if f_mid == 0.0 or (hi - lo) <= 1e-8:
             return round(mid, 8)
         if f_lo * f_mid < 0:
             if f_mid * f_il < 0:
@@ -470,6 +490,24 @@ STALENESS_LIMIT_S    = 15 * 60   # 15 minutes — flag as stale
 STALENESS_FATAL_S    = 24 * 3600  # 24 hours — truly bad (weekend/holiday)
 MARKET_OPEN_GRACE_S  = 6  * 3600  # 6 hours after close — allow stale data through
 
+def _timestamp_epoch(value):
+    if value is None or value == "":
+        return None
+    try:
+        numeric = float(value)
+        if math.isfinite(numeric):
+            return numeric / 1e9 if abs(numeric) >= 1e17 else numeric / 1e3 if abs(numeric) >= 1e11 else numeric
+    except (TypeError, ValueError):
+        pass
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def check_data_quality(contract, spot, now_ts):
     """Returns (quality, flags). 'bad' contracts are dropped; 'flagged' kept with marks."""
     flags = []
@@ -493,14 +531,24 @@ def check_data_quality(contract, spot, now_ts):
     # Determine staleness first — we relax the intrinsic check for stale quotes
     # because spot has moved since the quote was taken (after-hours / weekend).
     age_s = 0.0
-    ts_str = contract.get("quoteTimestamp", "")
-    if ts_str:
-        try:
-            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-            age_s = now_ts - ts.timestamp()
-            if age_s > STALENESS_LIMIT_S:
-                flags.append(f"STALE_{int(age_s//60)}MIN")
-        except: pass
+    option_ts = _timestamp_epoch(contract.get("quoteTimestamp"))
+    if option_ts is not None:
+        age_s = now_ts - option_ts
+        if age_s > STALENESS_LIMIT_S:
+            flags.append(f"STALE_{int(age_s//60)}MIN")
+        elif age_s < -60:
+            flags.append("QUOTE_TIMESTAMP_IN_FUTURE")
+    elif bid > 0 or ask > 0:
+        flags.append("QUOTE_TIMESTAMP_MISSING")
+
+    underlying_ts = _timestamp_epoch(contract.get("underlyingQuoteTimestamp"))
+    if option_ts is not None and underlying_ts is not None:
+        offset_s = abs(option_ts - underlying_ts)
+        contract["underlyingTimeDeltaSeconds"] = round(offset_s, 3)
+        if offset_s > 60:
+            flags.append("UNDERLYING_TIME_MISMATCH")
+    elif bid > 0 or ask > 0:
+        flags.append("UNDERLYING_TIMESTAMP_UNVERIFIED")
 
     # Price vs intrinsic — only fatal when data is fresh (< 6h old) because
     # after-hours/weekend quotes are valid at quote time but spot has since moved.
@@ -1902,6 +1950,7 @@ def fetch_alpaca_options(symbol, expiration=None):
     calls_all, puts_all = [], []
     loaded_exps = set()
     spot = 0.0
+    spot_timestamp = ""
 
     # Get spot price
     def _fetch_spot():
@@ -1912,21 +1961,25 @@ def fetch_alpaca_options(symbol, expiration=None):
                 d = _get(url, headers, timeout=5)
                 q = d.get("quotes", {}).get(symbol, {})
                 bp = sf(q.get("bp")); ap = sf(q.get("ap"))
-                if bp > 0 and ap > 0: return (bp + ap) / 2
-                if bp > 0: return bp
-                if ap > 0: return ap
+                price = (bp + ap) / 2 if bp > 0 and ap > 0 else bp or ap
+                if price > 0:
+                    return {"price": price, "timestamp": q.get("t") or q.get("timestamp", ""), "source": f"alpaca_{feed}"}
             except: pass
         try:
             url = f"https://data.alpaca.markets/v2/stocks/trades/latest?symbols={symbol}&feed=iex"
             d = _get(url, headers, timeout=5)
             t = d.get("trades", {}).get(symbol, {})
             p = sf(t.get("p"))
-            if p > 0: return p
+            if p > 0:
+                return {"price": p, "timestamp": t.get("t") or t.get("timestamp", ""), "source": "alpaca_iex_trade"}
         except: pass
-        return 0.0
+        return {"price": 0.0, "timestamp": "", "source": "unavailable"}
 
+    spot_quote = {"price": 0.0, "timestamp": "", "source": "unavailable"}
     try:
-        spot = _fetch_spot()
+        spot_quote = _fetch_spot()
+        spot = sf(spot_quote.get("price"))
+        spot_timestamp = str(spot_quote.get("timestamp", "") or "")
         if spot == 0:
             sys.stderr.write(f"spot: could not get spot for {symbol}\n")
     except Exception as e:
@@ -2130,6 +2183,7 @@ def fetch_alpaca_options(symbol, expiration=None):
             "aggressorMethod": agg_method,
             "obi":            round(obi, 4),
             "quoteTimestamp": qt,
+            "underlyingQuoteTimestamp": spot_timestamp,
             "ivBid":          baiv.get("ivBid", 0),
             "ivAsk":          baiv.get("ivAsk", 0),
             "bidAskIVSpread": baiv.get("bidAskIVSpread", 0),
@@ -2294,6 +2348,8 @@ def fetch_alpaca_options(symbol, expiration=None):
     return {
         "symbol":          symbol,
         "spot":            spot,
+        "spotQuoteTimestamp": spot_timestamp,
+        "spotQuoteSource": spot_quote.get("source", "unavailable"),
         "expirationDates": exp_dates,
         "calls":           calls_all,
         "puts":            puts_all,
@@ -3059,12 +3115,19 @@ def compute_chain_analytics(calls, puts, spot, r=0.0525):  # default = SOFR matc
         n_total  = len(all_c)
         n_clean  = sum(1 for x in all_c if x.get("dataQuality","") in ("clean","lse_enriched","intrinio_enriched","av_enriched"))
         n_iv_ok  = sum(1 for x in all_c if (x.get("iv",0) or 0) > 0.005)
+        n_sync_verified = sum(1 for x in all_c if "underlyingTimeDeltaSeconds" in x)
+        n_sync_mismatch = sum(1 for x in all_c if "UNDERLYING_TIME_MISMATCH" in x.get("qualityFlags", []))
+        n_sync_unverified = sum(1 for x in all_c if "UNDERLYING_TIMESTAMP_UNVERIFIED" in x.get("qualityFlags", []))
         analytics["dataQuality"] = {
             "total":    n_total,
             "clean":    n_clean,
             "cleanPct": round(n_clean / n_total * 100, 1) if n_total > 0 else 0,
             "ivOk":     n_iv_ok,
             "ivOkPct":  round(n_iv_ok / n_total * 100, 1) if n_total > 0 else 0,
+            "timestampAligned": n_sync_verified,
+            "timestampMismatch": n_sync_mismatch,
+            "timestampUnverified": n_sync_unverified,
+            "timestampAlignedPct": round(n_sync_verified / n_total * 100, 1) if n_total > 0 else 0,
         }
     except Exception as e:
         analytics["dataQuality"] = {}
@@ -3155,8 +3218,45 @@ def main():
                 bq = _spot_f.result(timeout=6)
                 if bq and bq.get("price", 0) > 0:
                     result["enrichedSpot"] = bq
-                    if abs(result.get("spot", 0) - bq["price"]) / max(bq["price"], 1) > 0.005:
-                        result["spot"] = bq["price"]
+                    primary_spot = sf(result.get("spot"))
+                    enriched_spot = sf(bq.get("price"))
+                    if primary_spot > 0:
+                        disagreement = abs(primary_spot - enriched_spot) / enriched_spot
+                        result["spotSourceDisagreementPct"] = round(disagreement * 100, 4)
+                        if disagreement > 0.005:
+                            for contract in result.get("calls", []) + result.get("puts", []):
+                                flags = contract.setdefault("qualityFlags", [])
+                                if "SPOT_SOURCE_DISAGREEMENT" not in flags:
+                                    flags.append("SPOT_SOURCE_DISAGREEMENT")
+                                if contract.get("dataQuality") == "clean":
+                                    contract["dataQuality"] = "flagged"
+                    else:
+                        result["spot"] = enriched_spot
+                        result["spotQuoteTimestamp"] = bq.get("timestamp", "")
+                        result["spotQuoteSource"] = bq.get("source", "enriched")
+                        recovery_ts = str(bq.get("timestamp", "") or "")
+                        recovery_now = time.time()
+                        for contract in result.get("calls", []) + result.get("puts", []):
+                            K = sf(contract.get("strike"))
+                            T = dte_to_T(contract.get("dte", 0))
+                            is_call = contract.get("type") == "call"
+                            q = get_div_yield(symbol)
+                            iv = sf(contract.get("iv"))
+                            if iv <= 0 and K > 0 and T > 0:
+                                iv = solve_iv_best(enriched_spot, K, T, 0.0525, sf(contract.get("bid")), sf(contract.get("ask")), is_call, q)
+                            contract["iv"] = iv
+                            contract["ivPct"] = round(iv * 100, 2) if iv > 0 else 0
+                            if iv > 0 and K > 0 and T > 0:
+                                contract.update(bs_greeks(enriched_spot, K, T, 0.0525, iv, is_call, q))
+                            contract["underlyingQuoteTimestamp"] = recovery_ts
+                            intrinsic = max(0.0, enriched_spot - K) if is_call else max(0.0, K - enriched_spot)
+                            contract["intrinsicValue"] = round(intrinsic, 4)
+                            contract["timeValue"] = round(max(0.0, sf(contract.get("mid")) - intrinsic), 4)
+                            baiv = calc_bidask_iv(sf(contract.get("bid")), sf(contract.get("ask")), enriched_spot, K, T, 0.0525, is_call, q)
+                            contract.update(baiv)
+                            quality, flags = check_data_quality(contract, enriched_spot, recovery_now)
+                            contract["qualityFlags"] = flags + ["SPOT_RECOVERED_AFTER_CHAIN"]
+                            contract["dataQuality"] = "flagged"
             except Exception as e:
                 sys.stderr.write(f"enrichedSpot: {e}\n")
             try:
